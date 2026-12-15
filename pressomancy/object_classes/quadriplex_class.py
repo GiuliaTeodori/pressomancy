@@ -610,6 +610,107 @@ class Quadriplex(metaclass=Simulation_Object):
                 changed.append(part)
         return changed
 
+    def rigidify_columns(self, gamma_T=None, gamma_R=None, exclude_internal=True):
+        '''
+        Turn each G column (G-tract) of the G4 into one rigid body (prototype, 15-12-2026).
+
+        A column is the three real corners stacked on top of each other (one per tetrad: top, center, bottom),
+        together with all their virtual sites (circ, square, patches). The corner of the central tetrad stays real
+        and carries mass, inertia and friction of the whole column; the top and bottom corners and every virtual
+        site related to them are re-related to it (VIRTUAL_SITES_RELATIVE). The G4 is then made of 4 rigid bodies,
+        held together only by the non-bonded H-bond patches (eps_patch), plus the loop and linker bonds.
+
+        Every bonded interaction whose partners all belong to the same column is deleted: the corner-corner FENE,
+        the patch-G-G angles (add_extra_bendings) and the patch-G-G-patch dihedrals (add_dihedrals) are all
+        column-internal and become constant. Bonds that leave the column (diag/across loops, linker) are kept:
+        they act on virtual sites and ESPResSo transfers the force and torque to the central corner.
+
+        Mass and inertia (free-draining sum over the 3 beads of the column):
+          M      = 3 m
+          I_perp = 2 m d^2 + 3 I0_perp      (d = distance between tetrad planes, rotation perpendicular to the axis)
+          I_par  = 3 I0_par
+        with m, I0 those of the central corner before the call (ESPResSo defaults: 1 and (1, 1, 1)).
+        The body frame z axis is the corner director, which is the G4 axis (set in Quartet.set_object).
+
+        Friction (only if gamma_T and gamma_R are given; needs THERMOSTAT_PER_PARTICLE and PARTICLE_ANISOTROPY):
+          gamma     = 3 gamma_T
+          gamma_rot = (2 gamma_T d^2 + 3 gamma_R, same, 3 gamma_R)
+        so the column feels the same friction as its three beads did. If they are not given, the central corner
+        uses the global Langevin gamma (3 times less translational friction than before).
+
+        Call it AFTER TelSeq.wrap_into_Tel and Quartet.add_h_bond_patches (both need the corners as real particles
+        with their own virtual sites); add_dihedrals / add_extra_bendings are not needed (their bonds would be deleted).
+        Not needed after a restart from checkpoint: virtual flags, relations, masses and frictions are checkpointed.
+        :param exclude_internal: add exclusions between all particles of the same column (their non-bonded forces
+                                 are internal to the rigid body and cancel, so this only saves time)
+        :return: list of dicts, one per column: {'real': id, 'virtual_corners': [id_top, id_bottom], 'parts': [ids]}
+        '''
+        assert len(self.associated_objects) == 3, "a quadriplex can only be created from 3 quartets!!! "
+        center_quartet, top_quartet, bottom_quartet = self.associated_objects
+
+        owned = []
+        for quartet in self.associated_objects:
+            parts, _ = quartet.get_owned_part()
+            owned.extend(parts)
+
+        def related_to(corner):
+            return [p for p in owned if p.id != corner.id and p.virtual and p.vs_relative[0] == corner.id]
+
+        columns = []
+        for center in center_quartet.corner_particles:
+            top = self._nearest_corner(center, top_quartet.corner_particles)
+            bottom = self._nearest_corner(center, bottom_quartet.corner_particles)
+            axis = np.array(center.director, dtype=float)
+            axis /= np.linalg.norm(axis)
+            d_top = np.array(top.pos) - np.array(center.pos)
+            d_bottom = np.array(bottom.pos) - np.array(center.pos)
+            d = 0.5 * (np.linalg.norm(d_top) + np.linalg.norm(d_bottom))
+            for vec in (d_top, d_bottom):
+                cos = abs(np.dot(vec, axis)) / np.linalg.norm(vec)
+                if not np.isclose(cos, 1.0, atol=1e-3):
+                    raise RuntimeError(
+                        f'column of corner {center.id}: top/bottom corner not on the G4 axis (cos={cos:.4f}); '
+                        'call rigidify_columns on the freshly built G4, before any integration')
+            column = [center, top, bottom]
+            for corner in column:
+                column.extend(related_to(corner))
+            column_ids = {p.id for p in column}
+
+            # 1. delete every bond fully inside the column (FENE, angles, dihedrals)
+            for p in column:
+                for bond in list(p.bonds):
+                    if all(pid in column_ids for pid in bond[1:]):
+                        p.delete_bond(bond)
+
+            # 2. re-relate the virtual sites of the top/bottom corners to the central corner, then the corners
+            for corner in (top, bottom):
+                for v in related_to(corner):
+                    v.vs_auto_relate_to(center)
+                corner.vs_auto_relate_to(center)
+
+            # 3. mass and inertia of the column
+            m = float(center.mass)
+            I0 = np.array(center.rinertia, dtype=float)
+            center.mass = 3. * m
+            center.rinertia = (2. * m * d ** 2 + 3. * I0[0], 2. * m * d ** 2 + 3. * I0[1], 3. * I0[2])
+
+            # 4. friction of the column
+            if gamma_T is not None and gamma_R is not None:
+                g_perp = 2. * gamma_T * d ** 2 + 3. * gamma_R
+                center.gamma = 3. * gamma_T * np.ones(3)
+                center.gamma_rot = np.array([g_perp, g_perp, 3. * gamma_R])
+
+            # 5. exclusions inside the column
+            if exclude_internal:
+                for p1, p2 in combinations(column, 2):
+                    if p2.id not in p1.exclusions:
+                        p1.add_exclusion(p2)
+
+            columns.append({'real': center.id, 'virtual_corners': [top.id, bottom.id],
+                            'parts': sorted(column_ids)})
+        self.rigid_columns = columns
+        return columns
+
     def add_dihedrals(self, dihedral_potential_handle=None):
             assert len(
                 self.associated_objects) == 3, "a quadriplex can only be created from 3 quartets!!! "
