@@ -610,7 +610,7 @@ class Quadriplex(metaclass=Simulation_Object):
                 changed.append(part)
         return changed
 
-    def rigidify_columns(self, gamma_T=None, gamma_R=None, exclude_internal=True):
+    def rigidify_columns(self, gamma_T=None, gamma_R=None, exclude_internal=True, inertia_scale=1.0):
         '''
         Turn each G column (G-tract) of the G4 into one rigid body (prototype, 15-12-2026).
 
@@ -643,6 +643,11 @@ class Quadriplex(metaclass=Simulation_Object):
         Not needed after a restart from checkpoint: virtual flags, relations, masses and frictions are checkpointed.
         :param exclude_internal: add exclusions between all particles of the same column (their non-bonded forces
                                  are internal to the rigid body and cancel, so this only saves time)
+        :param inertia_scale: multiplies the column rinertia. Equilibrium properties and the long-time rotational
+                              diffusion (kT/gamma_rot) do not depend on it. With inertia_scale=1 the patch torques make
+                              the columns rotate so fast that ESPResSo's rotational integrator heats them (kinetic
+                              temperature 5-10% above kT at dt 0.003, in the G4 with eps_patch 3.75); 10 removes it
+                              (tests of 15-12-2026).
         :return: list of dicts, one per column: {'real': id, 'virtual_corners': [id_top, id_bottom], 'parts': [ids]}
         '''
         assert len(self.associated_objects) == 3, "a quadriplex can only be created from 3 quartets!!! "
@@ -692,7 +697,8 @@ class Quadriplex(metaclass=Simulation_Object):
             m = float(center.mass)
             I0 = np.array(center.rinertia, dtype=float)
             center.mass = 3. * m
-            center.rinertia = (2. * m * d ** 2 + 3. * I0[0], 2. * m * d ** 2 + 3. * I0[1], 3. * I0[2])
+            center.rinertia = inertia_scale * np.array(
+                (2. * m * d ** 2 + 3. * I0[0], 2. * m * d ** 2 + 3. * I0[1], 3. * I0[2]))
 
             # 4. friction of the column
             if gamma_T is not None and gamma_R is not None:
